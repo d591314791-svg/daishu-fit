@@ -312,6 +312,43 @@ a {
   color: var(--ink);
 }
 
+.backup-notice {
+  border-color: rgba(0, 122, 255, 0.24);
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.backup-notice-title {
+  font-size: var(--text-body);
+  font-weight: 640;
+  color: var(--ink);
+}
+
+.backup-notice-desc {
+  margin-top: 2px;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.backup-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.backup-pill-btn {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: var(--text-sm);
+  font-weight: 620;
+  background: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
 /* Glass cards & hairline rows (zero card-in-card nesting) */
 .card {
   border-radius: 26px;

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'daishu-fit-v1';
+const CACHE_NAME = 'daishu-fit-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -13,7 +13,9 @@ const ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)).then(() => self.skipWaiting())
+    caches.open(CACHE_NAME)
+      .then((cache) => cache.addAll(ASSETS))
+      .then(() => self.skipWaiting())
   );
 });
 
@@ -25,21 +27,47 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function isIconAsset(pathname) {
+  return pathname.includes('/icons/') || pathname.endsWith('.png');
+}
+
+function networkFirst(req) {
+  const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2500));
+  const net = fetch(req, { cache: 'no-cache' }).then((res) => {
+    if (res && res.status === 200) {
+      const copy = res.clone();
+      caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+    }
+    return res;
+  });
+
+  return Promise.race([net, timeout]).catch(() =>
+    caches.match(req).then((cached) => cached || net)
+  );
+}
+
+function cacheFirst(req) {
+  return caches.match(req).then((cached) => {
+    const net = fetch(req).then((res) => {
+      if (res && res.status === 200) {
+        const copy = res.clone();
+        caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+      }
+      return res;
+    }).catch(() => cached);
+    return cached || net;
+  });
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  event.respondWith(
-    caches.match(req).then((cached) => {
-      const fetchPromise = fetch(req).then((res) => {
-        if (res && res.status === 200) {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-        }
-        return res;
-      }).catch(() => cached);
-      return cached || fetchPromise;
-    })
-  );
+
+  if (isIconAsset(url.pathname)) {
+    event.respondWith(cacheFirst(req));
+  } else {
+    event.respondWith(networkFirst(req));
+  }
 });

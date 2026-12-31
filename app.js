@@ -1,6 +1,9 @@
 'use strict';
 
 const STORAGE_KEY = 'daishu_fitness_v1';
+const IDB_NAME = 'daishu_fitness_db';
+const IDB_STORE = 'kv';
+const IDB_KEY = 'state_v1';
 
 const ICONS = {
   today: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v4.5l3 2"/></svg>',
@@ -45,31 +48,133 @@ function getDayById(id) {
   return WORKOUT_PLAN.find((d) => d.id === id) || WORKOUT_PLAN[0];
 }
 
+function defaultBackupMeta() {
+  return {
+    lastExportAt: null,
+    lastExportWeek: null,
+    dismissedWeek: null
+  };
+}
+
 function defaultState() {
   return {
     version: 1,
     sound: true,
     logs: [], // [{ date: 'YYYY-MM-DD', dayId: 'day1', completedAt: ts }]
     progress: {}, // { 'YYYY-MM-DD:day1': { warmup: bool, sets: { exId: [bool...] }, cardio: bool, cooldown: bool } }
-    unlocks: [] // [{ id, name, done }]
+    unlocks: [], // [{ id, name, done }]
+    backupMeta: defaultBackupMeta()
   };
 }
+
+function normalizeState(parsed) {
+  if (!parsed || parsed.version !== 1) return null;
+  const bm = parsed.backupMeta && typeof parsed.backupMeta === 'object' ? parsed.backupMeta : {};
+  return {
+    version: 1,
+    sound: parsed.sound !== false,
+    logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+    progress: parsed.progress && typeof parsed.progress === 'object' ? parsed.progress : {},
+    unlocks: Array.isArray(parsed.unlocks) ? parsed.unlocks : [],
+    backupMeta: {
+      lastExportAt: typeof bm.lastExportAt === 'number' ? bm.lastExportAt : null,
+      lastExportWeek: typeof bm.lastExportWeek === 'string' ? bm.lastExportWeek : null,
+      dismissedWeek: typeof bm.dismissedWeek === 'string' ? bm.dismissedWeek : null
+    }
+  };
+}
+
+function hasAnyData(st) {
+  if (!st) return false;
+  return st.logs.length > 0 || st.unlocks.length > 0 || Object.keys(st.progress || {}).length > 0;
+}
+
+let hadLocalSnapshot = false;
 
 function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return defaultState();
-    const parsed = JSON.parse(raw);
-    if (!parsed || parsed.version !== 1) return defaultState();
-    return {
-      version: 1,
-      sound: parsed.sound !== false,
-      logs: Array.isArray(parsed.logs) ? parsed.logs : [],
-      progress: parsed.progress && typeof parsed.progress === 'object' ? parsed.progress : {},
-      unlocks: Array.isArray(parsed.unlocks) ? parsed.unlocks : []
-    };
+    const normalized = normalizeState(JSON.parse(raw));
+    if (!normalized) return defaultState();
+    hadLocalSnapshot = true;
+    return normalized;
   } catch {
     return defaultState();
+  }
+}
+
+/* IndexedDB mirror for extra iOS persistence resilience */
+function openMirrorDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('no-idb'));
+      return;
+    }
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPutState(snapshot) {
+  try {
+    const db = await openMirrorDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(snapshot, IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {}
+}
+
+async function idbGetState() {
+  try {
+    const db = await openMirrorDb();
+    const val = await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return normalizeState(val);
+  } catch {
+    return null;
+  }
+}
+
+async function bootstrapStorage() {
+  try {
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage.persist().catch(() => {});
+    }
+  } catch {}
+
+  if (!hadLocalSnapshot || !hasAnyData(state)) {
+    const mirrored = await idbGetState();
+    if (mirrored && hasAnyData(mirrored)) {
+      state = mirrored;
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch {}
+      selectedDayId = recommendedDayId();
+      render();
+      showToast('已从本地镜像自动恢复记录');
+      return;
+    }
+  }
+
+  if (hasAnyData(state)) {
+    idbPutState(state);
   }
 }
 
@@ -94,6 +199,7 @@ function saveState() {
   } catch {
     showToast('存储空间不足，暂未能保存');
   }
+  idbPutState(state);
 }
 
 function showToast(msg) {
@@ -128,13 +234,108 @@ function consecutivePriorDays() {
   return streak;
 }
 
-function workoutsThisWeek() {
-  const now = new Date();
-  const dow = (now.getDay() + 6) % 7; // Monday = 0
+function currentWeekRange(now = new Date()) {
+  const dow = (now.getDay() + 6) % 7; // Monday = 0, Sunday = 6
   const mon = shiftDay(todayKey(now), -dow);
   const sun = shiftDay(mon, 6);
+  return { weekKey: mon, mon, sun, isSunday: dow === 6 };
+}
+
+function workoutsThisWeek(now = new Date()) {
+  const { mon, sun } = currentWeekRange(now);
   const uniq = new Set(state.logs.filter((l) => l.date >= mon && l.date <= sun).map((l) => l.date));
   return uniq.size;
+}
+
+function workoutCountThisWeek(now = new Date()) {
+  const { mon, sun } = currentWeekRange(now);
+  return state.logs.filter((l) => l.date >= mon && l.date <= sun).length;
+}
+
+/* Weekly backup reminder:
+ * - Trigger at most once per Mon–Sun natural week (never stacked)
+ * - Rule 1: Reached 5 workouts this week -> remind once
+ * - Rule 2: Did not reach 5 workouts, but Sunday (day 7 of week) arrived -> remind once
+ * - If already backed up or dismissed this week, stay silent for the rest of the week */
+function getBackupReminder(now = new Date()) {
+  if (!state.logs.length) return null;
+  const { weekKey, isSunday } = currentWeekRange(now);
+  const bm = state.backupMeta || defaultBackupMeta();
+  if (bm.lastExportWeek === weekKey || bm.dismissedWeek === weekKey) {
+    return null;
+  }
+  const count = workoutCountThisWeek(now);
+  if (count >= 5) {
+    return {
+      weekKey,
+      reason: 'five',
+      title: '本周已练满 5 次，顺手存一份备份',
+      desc: '存到 iPhone「文件 / iCloud 云盘」，清缓存或换机都不怕丢记录。'
+    };
+  }
+  if (isSunday && (count >= 1 || !bm.lastExportAt)) {
+    return {
+      weekKey,
+      reason: 'sunday',
+      title: '本周收官，顺手留一份记录备份',
+      desc: '存到 iPhone「文件 / iCloud 云盘」，清缓存或换机都不怕丢记录。'
+    };
+  }
+  return null;
+}
+
+function renderBackupReminderHtml() {
+  const rem = getBackupReminder();
+  if (!rem) return '';
+  return `
+    <div class="notice-bar backup-notice glass" data-reminder-reason="${rem.reason}">
+      <div>
+        <div class="backup-notice-title">${esc(rem.title)}</div>
+        <div class="backup-notice-desc">${esc(rem.desc)}</div>
+      </div>
+      <div class="backup-notice-actions">
+        <button type="button" class="backup-pill-btn" data-action="export-backup">备份到文件</button>
+        <button type="button" class="text-btn" data-action="dismiss-backup-reminder">本周不再提醒</button>
+      </div>
+    </div>
+  `;
+}
+
+async function performExportBackup() {
+  const filename = `戴鼠健身-备份-${todayKey()}.json`;
+  const jsonText = JSON.stringify(state, null, 2);
+  const blob = new Blob([jsonText], { type: 'application/json' });
+
+  let exported = false;
+  try {
+    if (typeof File !== 'undefined' && navigator.canShare && typeof navigator.share === 'function') {
+      const file = new File([blob], filename, { type: 'application/json' });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: '戴鼠健身记录备份' });
+        exported = true;
+      }
+    }
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      return;
+    }
+  }
+
+  if (!exported) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  state.backupMeta = state.backupMeta || defaultBackupMeta();
+  state.backupMeta.lastExportAt = Date.now();
+  state.backupMeta.lastExportWeek = currentWeekRange().weekKey;
+  saveState();
+  render();
+  showToast('备份已保存，本周不再重复提醒');
 }
 
 function progressKey(date, dayId) {
@@ -392,6 +593,8 @@ function renderToday() {
 
     <div class="day-segment glass" role="tablist" aria-label="选择训练日">${dayTabs}</div>
 
+    ${renderBackupReminderHtml()}
+
     ${restAdvice}
 
     <section class="card-flush glass">
@@ -566,6 +769,8 @@ function renderLog() {
       </div>
     </header>
 
+    ${renderBackupReminderHtml()}
+
     <section class="card glass">
       <div class="summary-grid">
         <div>
@@ -607,7 +812,7 @@ function renderLog() {
       <button type="button" class="row-item" data-action="export-backup">
         <div>
           <h3>导出记录备份</h3>
-          <div class="sm">保存为 JSON 文件，换手机或清缓存前留底</div>
+          <div class="sm">${state.backupMeta && state.backupMeta.lastExportAt ? `上次备份：${todayKey(new Date(state.backupMeta.lastExportAt))} · 本地双写保护已开启` : '保存为 JSON 存到「文件 / iCloud」，本地双写保护已开启'}</div>
         </div>
         <span class="muted">${ICONS.next}</span>
       </button>
@@ -826,14 +1031,16 @@ document.addEventListener('click', (e) => {
   }
 
   if (action === 'export-backup') {
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `戴鼠健身-备份-${todayKey()}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    showToast('已导出备份文件');
+    performExportBackup();
+    return;
+  }
+
+  if (action === 'dismiss-backup-reminder') {
+    state.backupMeta = state.backupMeta || defaultBackupMeta();
+    state.backupMeta.dismissedWeek = currentWeekRange().weekKey;
+    saveState();
+    render();
+    showToast('本周不再提醒备份');
     return;
   }
 
@@ -883,15 +1090,9 @@ document.addEventListener('change', (e) => {
   const reader = new FileReader();
   reader.onload = () => {
     try {
-      const parsed = JSON.parse(String(reader.result || ''));
-      if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.logs)) throw new Error();
-      state = {
-        version: 1,
-        sound: parsed.sound !== false,
-        logs: parsed.logs,
-        progress: parsed.progress && typeof parsed.progress === 'object' ? parsed.progress : {},
-        unlocks: Array.isArray(parsed.unlocks) ? parsed.unlocks : []
-      };
+      const normalized = normalizeState(JSON.parse(String(reader.result || '')));
+      if (!normalized) throw new Error();
+      state = normalized;
       saveState();
       selectedDayId = recommendedDayId();
       render();
@@ -916,4 +1117,5 @@ document.addEventListener('visibilitychange', () => {
 });
 
 render();
+bootstrapStorage();
 setInterval(tickTimer, 250);
